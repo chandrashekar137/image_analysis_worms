@@ -1,23 +1,4 @@
-"""
-Pipeline A: Nematic-field analysis of a single frame of moving worms.
-
-Given a 2D grayscale image (worms bright on dark background), computes:
-  - Worm binary mask
-  - Per-pixel orientation theta(x,y) and coherence (structure tensor)
-  - Coarse-grained Q-tensor -> scalar nematic order S(x,y) and director
-  - Density field rho(x,y) = local worm area fraction
-  - +/- 1/2 topological defect locations
-
-Units: all lengths in pixels. Multiply by the physical pixel size later to
-convert S (dimensionless), rho (dimensionless), and defect positions to
-physical units. Time units are frame index; multiply by seconds/frame later.
-
-Usage:
-    python pipeline_A.py input.npy output_figure.png
-"""
-
 import os
-import sys
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.colors import hsv_to_rgb
@@ -31,11 +12,15 @@ import imageio.v2 as imageio
 # --------------------------------------------------------------------------
 # Tunable parameters
 # --------------------------------------------------------------------------
+#-------- Used in preprocessing
 SIGMA_BG       = 40.0   # background-subtraction Gaussian (>> worm width)
 SIGMA_SMOOTH   = 1.0    # pre-smoothing before gradients (< worm width)
+#-------- Used in structure_tensor_orientation
 SIGMA_TENSOR   = 0.3 #5 # structure-tensor integration scale (~ worm width)
+#-------- Used in neamatic fields for cg-ing theta values 
 W_COARSE       = 20.0    # coarse-graining scale for Q-tensor & density
 MASK_FLOOR     = 0.02   # minimum local worm coverage for valid Q
+#-------- Used in calculating topological defects
 DEFECT_MIN_DIST = 15    # min separation between detected defects (pixels)
 DEFECT_THRESH   = 0.002 # magnitude threshold on defect-density field
 
@@ -138,9 +123,176 @@ def density_coarsegraining(img, box, threshold):
             arr = img[i*box:(i+1)*box, j*box:(j+1)*box]
             dens[i, j] = np.sum(arr > threshold)/(box*box)
     return(dens)
-# --------------------------------------------------------------------------
-# Plotting
-# --------------------------------------------------------------------------
+
+
+
+def structure_factor_2d(rho, pixel_size=1.0):
+    Ny, Nx = rho.shape    
+    drho = rho - rho.mean()
+    
+    F = np.fft.fft2(drho)
+    N = rho.sum() if rho.sum() > 0 else rho.size
+    S = np.abs(F)**2/N
+    
+    # Center q=0 for plotting
+    S = np.fft.fftshift(S)
+    
+    # Build q-grids in physical units
+    qx = 2*np.pi * np.fft.fftshift(np.fft.fftfreq(Nx, d=pixel_size))
+    qy = 2*np.pi * np.fft.fftshift(np.fft.fftfreq(Ny, d=pixel_size))
+    
+    return S, qx, qy
+
+
+def radial_average(S_2d, qx, qy, nbins=100):
+    """Azimuthally average S(qx,qy) to get S(q)."""
+    QX, QY = np.meshgrid(qx, qy)
+    Q = np.sqrt(QX**2 + QY**2)
+    
+    q_max = Q.max()
+    bins = np.linspace(0, q_max, nbins+1)
+    q_centers = 0.5*(bins[:-1] + bins[1:])
+    
+    S_q = np.zeros(nbins)
+    for i in range(nbins):
+        mask = (Q >= bins[i]) & (Q < bins[i+1])
+        if mask.any():
+            S_q[i] = S_2d[mask].mean()    
+    return q_centers, S_q
+
+
+
+
+
+def plotting(img, frame_no, xx):
+    if xx==1:
+        plt.imshow(img, cmap="gray")
+        plt.colorbar()  # shows actual pixel value scale
+        plt.title(str("Frame = ") + str(frame_no))
+        plt.show()
+
+        # If multichannel: pick one channel
+        #plt.imshow(img[:, :], cmap="gray")  # first channel
+
+    elif xx==2:
+        plt.hist(img.flatten(), bins=100)
+        plt.xlabel("Intensity")
+        plt.ylabel("Frequency")
+        plt.title("Pixel intensity histogram")
+        plt.show()
+
+    elif xx==0:  ## single strip plotting
+        index = np.linspace(0, len(img), len(img))
+        plt.plot(index, img)
+        plt.show()
+
+    
+def plotting_wrt_coherence(b, theta, coherence):
+    hsv = np.zeros((*theta.shape, 3))
+    hsv[..., 0] = theta         # hue in [0, 1]
+    hsv[..., 1] = 1.0                     # full saturation
+    hsv[..., 2] = b / b.max() #coherence              # bright where confident, dark where noise
+
+    rgb = mcolors.hsv_to_rgb(hsv)
+    #plt.imshow(rgb, origin='lower')
+    #plt.colorbar()
+    #plt.show()
+    return rgb
+
+
+def making_multiple_plots(a, video = True):
+   
+    output_dir = "Structure_Factor"
+    s = np.shape(a)
+    plot_until = s[0] 
+
+    os.makedirs(output_dir, exist_ok=True)
+    for i in range(plot_until): 
+        b = a[i][:, :]
+        b = preprocess(b)
+        masked, thr = worm_mask(b)
+        angle, angle_masked, coh, coh_masked = structure_tensor_orientation(b, masked)
+        Qxx_n, Qxy_n, S, director, density, valid = nematic_fields(angle, masked, W_COARSE)
+
+        director = (director + np.pi/2)/(np.pi)
+        #print(i, director.min(), director.max())        
+        #im = density_coarsegraining(b, 4, thr)
+        rgb = plotting_wrt_coherence(b, director, coh)
+
+
+        # S, qx, qy = structure_factor_2d(masked)
+        # q_centers, S_q = radial_average(S, qx, qy, nbins=100)
+
+
+        
+
+        fig, ax = plt.subplots()
+
+        # plt.plot(q_centers, S_q)
+        # ax=plt.gca()
+        # ax.set_xscale('log')
+        # ax.set_yscale('log')
+
+
+        plt.imshow(rgb, cmap='viridis') #, origin='lower'
+        plt.colorbar()
+        plt.title(f"Frame {i}")
+        fig.savefig(os.path.join(output_dir, f"frame_{i}.png"))
+        plt.close(fig)  
+
+       
+    if video == True:
+        filenames = sorted(
+            [f for f in os.listdir(output_dir) if f.endswith(".png")],
+            key=lambda x: int(x.replace("frame_", "").replace(".png", ""))
+        )
+
+        vid_name = str(output_dir) + ".mp4"
+        with imageio.get_writer(os.path.join(output_dir, vid_name), format="ffmpeg", fps=10) as writer:
+            for f in filenames:
+                frame = imageio.imread(os.path.join(output_dir, f))
+                writer.append_data(frame)
+
+
+
+a = mrc.imread('wild46-1um15_R3D.dv')
+a = np.array(a)
+#making_multiple_plots(a, True)  ##### define what to plot and the output_directory
+
+fr = 10
+b = a[fr][:, :]
+b = preprocess(b)
+masked, thr = worm_mask(b)
+print(thr)
+#angle, angle_masked, coh, coh_masked = structure_tensor_orientation(b, masked)
+#Qxx_n, Qxy_n, S, director, density, valid = nematic_fields(angle, masked, W_COARSE)
+
+#cg_density = density_coarsegraining(b, 16, thr)
+#plotting(coh, fr, 1)
+#plotting(b, fr, 2)
+#plotting(b[101], 0)
+#plotting_wrt_coherence(b, angle, coh)
+#plotting(density, fr, 1)
+#plotting(valid, fr, 1)
+#plotting(S, fr, 1)
+#plotting(cg_density, fr, 1)
+
+################################################################################################################################################################
+
+
+
+S, qx, qy = structure_factor_2d(masked)
+q_centers, S_q = radial_average(S, qx, qy, nbins=100)
+
+plt.plot(q_centers, S_q)
+ax=plt.gca()
+ax.set_xscale('log')
+ax.set_yscale('log')
+plt.show()
+################################################################################################################################################################
+################################################################################################################################################################
+################################################################################################################################################################
+
 def make_figure(raw, mask, theta, coherence, S, director, density,
                 pos_defects, neg_defects, outpath):
     lo, hi = np.percentile(raw, [1, 99.5])
@@ -232,109 +384,4 @@ def run(input_npy, output_png):
         "Qxx": Qxx, "Qxy": Qxy, "S": S, "director": director,
         "density": density, "pos_defects": pos, "neg_defects": neg,
     }
-
-def plotting(img, frame_no, xx):
-    if xx==1:
-        plt.imshow(img, cmap="gray")
-        plt.colorbar()  # shows actual pixel value scale
-        plt.title(str("Frame = ") + str(frame_no))
-        plt.show()
-
-        # If multichannel: pick one channel
-        #plt.imshow(img[:, :], cmap="gray")  # first channel
-
-    elif xx==2:
-        plt.hist(img.flatten(), bins=100)
-        plt.xlabel("Intensity")
-        plt.ylabel("Frequency")
-        plt.title("Pixel intensity histogram")
-        plt.show()
-
-    elif xx==0:  ## single strip plotting
-        index = np.linspace(0, len(img), len(img))
-        plt.plot(index, img)
-        plt.show()
-
-    
-def plotting_wrt_coherence(b, theta, coherence):
-    hsv = np.zeros((*theta.shape, 3))
-    hsv[..., 0] = theta/ np.pi          # hue in [0, 1]
-    hsv[..., 1] = 1.0                     # full saturation
-    hsv[..., 2] = b / b.max() #coherence              # bright where confident, dark where noise
-
-    rgb = mcolors.hsv_to_rgb(hsv)
-    #plt.imshow(rgb, origin='lower')
-    #plt.colorbar()
-    #plt.show()
-    return rgb
-
-
-def making_multiple_plots(a):
-   #k
-    output_dir = "D_director_field_wrt_coherence_larger_cg"
-    os.makedirs(output_dir, exist_ok=True)
-
-    s = np.shape(a)
-    
-    for i in range(s[0]):
-        b = a[i][:, :]
-        b = preprocess(b)
-        masked, thr = worm_mask(b)
-        angle, angle_masked, coh, coh_masked = structure_tensor_orientation(b, masked)
-        Qxx_n, Qxy_n, S, director, density, valid = nematic_fields(angle, masked, W_COARSE)
-        director = director + np.pi/2
-        #print(i, director.min(), director.max())
-        
-        #im = density_coarsegraining(b, 4, thr)
-        rgb = plotting_wrt_coherence(b, director, coh)
-        
-
-        fig, ax = plt.subplots()
-        plt.imshow(rgb, cmap='viridis') #, origin='lower'
-        plt.colorbar()
-        plt.title(f"Frame {i}")
-        fig.savefig(os.path.join(output_dir, f"frame_{i}.png"))
-        plt.close(fig)     
-
-    filenames = sorted(
-        [f for f in os.listdir(output_dir) if f.endswith(".png")],
-        key=lambda x: int(x.replace("frame_", "").replace(".png", ""))
-    )
-
-    vid_name = str(output_dir) + ".mp4"
-    with imageio.get_writer(os.path.join(output_dir, vid_name), format="ffmpeg", fps=10) as writer:
-        for f in filenames:
-            frame = imageio.imread(os.path.join(output_dir, f))
-            writer.append_data(frame)
-
-
-a = mrc.imread('wild46-1um15_R3D.dv')
-a = np.array(a)
-making_multiple_plots(a)  ##### define what to plot and the output_directory
-
-fr = 0
-b = a[fr][:, :]
-b = preprocess(b)
-masked, thr = worm_mask(b)
-print(thr)
-angle, angle_masked, coh, coh_masked = structure_tensor_orientation(b, masked)
-Qxx_n, Qxy_n, S, director, density, valid = nematic_fields(angle, masked, W_COARSE)
-
-#cg_density = density_coarsegraining(b, 16, thr)
-
-#plotting(coh, fr, 1)
-#plotting(b, 2)
-#plotting(b[101], 0)
-#plotting_wrt_coherence(b, angle, coh)
-#plotting(density, fr, 1)
-#plotting(valid, 1)
-#plotting(S, 1)
-#plotting(cg_density, fr, 1)
-
-
-
-
-
-
-
 #make_figure(raw, mask, theta, coherence, S, director, density, pos_defects, neg_defects, outpath)
